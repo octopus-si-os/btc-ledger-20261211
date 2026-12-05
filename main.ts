@@ -1,4 +1,4 @@
-// BTC Ledger Strategy — Iteration 4 (Downside-Vol Sizing + Dual-Scale Regime + Conditional Profit-Lock Stops)
+// BTC Ledger Strategy — Iteration 5 (Full-Sigma Entry Gates + Downside-Vol Sizing + 48-Bar Trend & DD Control)
 // Protocol: agent-fun/btc-ledger/v1 (lockstep newline-delimited JSON on stdin/stdout).
 // Runtime: Node 22+ erasable TypeScript, zero dependencies, deterministic.
 
@@ -32,17 +32,17 @@ interface AssetState {
   emaSlow: number;     // 40-bar (10h)
   emaMidHist: number[];
   emaSlowHist: number[];
-  sigma: number;       // rolling 24-bar realized 15m stdev
-  sigmaDown: number;   // rolling 24-bar downside semideviation (scaled to match symmetric sigma)
+  sigma: number;       // rolling 24-bar realized 15m stdev (used for statistical z-gates)
+  sigmaDown: number;   // rolling 24-bar downside semideviation (used for position sizing)
   ret1: number;
   ret2: number;
   ret8: number;
   ret12: number;
-  ret16: number;
   ret32: number;
+  ret48: number;
   er12: number;
-  er16: number;
   er32: number;
+  er48: number;
   entryPrice: number;
   peakPrice: number;
   barsHeld: number;
@@ -92,11 +92,11 @@ function getOrCreate(name: string): AssetState {
       ret2: 0,
       ret8: 0,
       ret12: 0,
-      ret16: 0,
       ret32: 0,
+      ret48: 0,
       er12: 0,
-      er16: 0,
       er32: 0,
+      er48: 0,
       entryPrice: 0,
       peakPrice: 0,
       barsHeld: 0,
@@ -257,7 +257,6 @@ function computeVolStats(logRets: number[], window: number): { sigma: number; si
     sq += d * d;
   }
   const stdev = Math.sqrt(sq / Math.max(1, count - 1));
-  // Multiply by sqrt(2) so downside semideviation equals stdev for symmetric zero-mean noise.
   const downDev = Math.sqrt((2 * downSq) / count);
   return {
     sigma: clamp(stdev, 0.0020, 0.025),
@@ -279,7 +278,7 @@ function computeFastBreadth(): number {
   let count = 0;
   for (const a of assets.values()) {
     const n = a.closes.length;
-    if (n >= 16 && a.ret12 >= 0.011 && a.er12 >= 0.34 && a.closes[n - 1]! > a.emaMid) {
+    if (n >= 16 && a.ret12 >= 0.011 && a.er12 >= 0.35 && a.closes[n - 1]! > a.emaMid) {
       count += 1;
     }
   }
@@ -380,11 +379,11 @@ function decide(line: string): Decision {
   s.ret2 = n > 2 ? Math.log(cNum / s.closes[n - 3]!) : 0;
   s.ret8 = n > 8 ? Math.log(cNum / s.closes[n - 9]!) : 0;
   s.ret12 = n > 12 ? Math.log(cNum / s.closes[n - 13]!) : 0;
-  s.ret16 = n > 16 ? Math.log(cNum / s.closes[n - 17]!) : 0;
   s.ret32 = n > 32 ? Math.log(cNum / s.closes[n - 33]!) : 0;
+  s.ret48 = n > 48 ? Math.log(cNum / s.closes[n - 49]!) : 0;
   s.er12 = computeEfficiencyRatio(s.closes, 12);
-  s.er16 = computeEfficiencyRatio(s.closes, 16);
   s.er32 = computeEfficiencyRatio(s.closes, 32);
+  s.er48 = computeEfficiencyRatio(s.closes, 48);
 
   // Never emit orders on step 287 (final step of a 288-step window; engine auto-closes at close).
   if (stepIndex >= 287) return HOLD;
@@ -396,34 +395,33 @@ function decide(line: string): Decision {
     const pnl = s.entryPrice > 0 ? cNum / s.entryPrice - 1 : 0;
     const peakPnl = s.entryPrice > 0 ? s.peakPrice / s.entryPrice - 1 : 0;
     const ddFromPeak = s.peakPrice > 0 ? 1 - cNum / s.peakPrice : 0;
-    const riskVol = Math.max(s.sigmaDown, 0.75 * s.sigma);
 
     // 1) Flash-crash / sudden shock exit
-    const shockDrop1 = s.ret1 <= -Math.max(0.019, 3.6 * riskVol);
-    const shockDrop2 = s.ret2 <= -Math.max(0.026, 4.4 * riskVol);
+    const shockDrop1 = s.ret1 <= -Math.max(0.019, 3.6 * s.sigma);
+    const shockDrop2 = s.ret2 <= -Math.max(0.026, 4.4 * s.sigma);
     if (shockDrop1 || shockDrop2) {
       s.cooldownUntilStep = stepIndex + 12;
       return tryPlaceSellAll(s, t, cBig);
     }
 
     // 2) Portfolio-level emergency drawdown guard on losing positions
-    if (portDD >= 0.024 && pnl < -0.005) {
+    if (portDD >= 0.021 && pnl < -0.004) {
       s.cooldownUntilStep = stepIndex + 16;
       return tryPlaceSellAll(s, t, cBig);
     }
 
-    // 3) Conditional profit-ratcheting trailing stop:
-    //    Give intact trends room to breathe; tighten only once momentum rolls over (close < emaFast or ret8 < 0).
-    const momentumSoftening = cNum < s.emaFast || s.ret8 < -0.002;
-    let trailStop = clamp(5.4 * riskVol, 0.022, 0.038);
-    const hardStop = clamp(4.0 * riskVol, 0.016, 0.028);
+    // 3) Trend-preserving conditional profit-ratcheting trailing stop:
+    //    Give intact trends (close >= emaMid) wide room; tighten only when trend rolls over (close < emaMid).
+    const trendRollingOver = cNum < s.emaMid && s.ret8 < -0.003;
+    let trailStop = clamp(5.6 * s.sigma, 0.023, 0.040);
+    const hardStop = clamp(4.0 * s.sigma, 0.015, 0.026);
     let breakevenFloor = false;
 
-    if (peakPnl >= 0.055 && momentumSoftening) {
-      trailStop = clamp(3.6 * riskVol, 0.017, 0.026);
+    if (peakPnl >= 0.055 && trendRollingOver) {
+      trailStop = clamp(3.6 * s.sigma, 0.017, 0.026);
       breakevenFloor = true;
-    } else if (peakPnl >= 0.030 && momentumSoftening) {
-      trailStop = clamp(4.2 * riskVol, 0.019, 0.029);
+    } else if (peakPnl >= 0.030 && trendRollingOver) {
+      trailStop = clamp(4.2 * s.sigma, 0.019, 0.029);
       breakevenFloor = true;
     }
 
@@ -432,11 +430,11 @@ function decide(line: string): Decision {
       return tryPlaceSellAll(s, t, cBig);
     }
 
-    // 4) Structural trend breakdown (require breakdown below slow EMA or deep break below mid EMA)
+    // 4) Structural trend breakdown
     if (
       s.barsHeld >= 6 &&
       ((s.emaFast < s.emaSlow && cNum < s.emaSlow) ||
-        (s.emaFast < s.emaMid && cNum < s.emaMid * 0.994 && s.ret8 < -0.010))
+        (s.emaFast < s.emaMid && cNum < s.emaMid * 0.993 && s.ret8 < -0.010))
     ) {
       s.cooldownUntilStep = stepIndex + (pnl < 0.006 ? 10 : 6);
       return tryPlaceSellAll(s, t, cBig);
@@ -465,13 +463,13 @@ function decide(line: string): Decision {
   // No new speculative entries in final 6 bars (90m) — insufficient time to clear 60 bps round-trip fee
   if (stepIndex >= 282) return HOLD;
 
-  // Hard portfolio drawdown circuit breaker: halt new risk after 2.4% DD
-  if (portDD >= 0.024) return HOLD;
+  // Hard portfolio drawdown circuit breaker: halt new risk after 2.0% DD
+  if (portDD >= 0.020) return HOLD;
 
   // Respect cooldown and minimum warmup
   if (n < 24 || stepIndex < s.cooldownUntilStep) return HOLD;
 
-  // Intrabar shock / exhaustion-wick veto
+  // Intrabar shock / exhaustion-wick / extreme blow-off veto
   const shockRange = intrabarRange > Math.max(0.042, 8.5 * s.sigma);
   const upperWickRatio = hNum > lNum ? (hNum - cNum) / (hNum - lNum) : 0;
   if (shockRange || upperWickRatio > 0.62 || cNum < oNum * 0.995) return HOLD;
@@ -479,10 +477,10 @@ function decide(line: string): Decision {
   // Adaptive stringency & sizing throttle based on live drawdown and loss streak
   let zPenalty = 0;
   let sizeThrottle = 1.0;
-  if (consecutiveLosses >= 2 || portDD >= 0.014) {
+  if (consecutiveLosses >= 2 || portDD >= 0.012) {
     zPenalty = 0.65;
     sizeThrottle = 0.55;
-  } else if (consecutiveLosses >= 1 || portDD >= 0.007) {
+  } else if (consecutiveLosses >= 1 || portDD >= 0.006) {
     zPenalty = 0.30;
     sizeThrottle = 0.75;
   }
@@ -493,14 +491,14 @@ function decide(line: string): Decision {
   const midRising = s.emaMidHist.length >= 5 && s.emaMid > s.emaMidHist[s.emaMidHist.length - 5]!;
   const slowRising = s.emaSlowHist.length >= 6 && s.emaSlow > s.emaSlowHist[s.emaSlowHist.length - 6]!;
 
-  // Use downside-aware volatility denominator so clean upside breakouts are not penalized by their own gain bars.
-  const normVol = Math.max(s.sigmaDown, 0.70 * s.sigma);
-  const z12 = s.ret12 / (normVol * Math.sqrt(12));
-  const z32 = s.ret32 / (normVol * Math.sqrt(32));
-  const z8 = s.ret8 / (normVol * Math.sqrt(8));
+  // Strict full-sigma statistical z-scores for entry gating (preserves chop immunity)
+  const z12 = s.ret12 / (s.sigma * Math.sqrt(12));
+  const z32 = s.ret32 / (s.sigma * Math.sqrt(32));
+  const z48 = s.ret48 / (s.sigma * Math.sqrt(48));
+  const z8 = s.ret8 / (s.sigma * Math.sqrt(8));
 
-  // PATH 1: Structural multi-hour trend (32-bar = 8h, filters out shorter chop cycles)
-  const structuralSignal =
+  // PATH 1: Structural 8h trend (32-bar)
+  const structural32 =
     n >= 34 &&
     cNum > s.emaFast &&
     s.emaFast > s.emaMid &&
@@ -514,24 +512,40 @@ function decide(line: string): Decision {
     s.ret8 >= 0.003 &&
     z8 >= 0.5;
 
-  // PATH 2: High-velocity cross-market breakout (requires breadth >= 2 to prevent single-asset chop)
-  const fastBreakoutSignal =
+  // PATH 2: Steady 12h grinding bull trend (48-bar, catches smooth rallies that never spike hard over 4h)
+  const steady48 =
+    n >= 50 &&
+    structBreadth >= 2 &&
+    cNum > s.emaFast &&
+    s.emaFast > s.emaMid &&
+    s.emaMid > s.emaSlow &&
+    midRising &&
+    slowRising &&
+    s.ret48 >= 0.028 &&
+    z48 >= 1.90 + zPenalty &&
+    s.er48 >= 0.24 &&
+    s.ret12 >= 0.006 &&
+    cNum <= s.emaFast * (1 + 2.8 * s.sigma);
+
+  // PATH 3: High-velocity cross-market breakout (requires breadth >= 2 to prevent single-asset chop)
+  const fastBreakout =
     fastBreadth >= 2 &&
     cNum > s.emaFast &&
     s.emaFast > s.emaMid &&
     midRising &&
     cNum >= prevHigh32 * 0.998 &&
-    s.ret12 >= 0.014 &&
-    z12 >= 1.70 + zPenalty &&
-    s.er12 >= 0.40 &&
-    s.ret8 >= 0.007;
+    s.ret12 >= 0.015 &&
+    z12 >= 1.75 + zPenalty &&
+    s.er12 >= 0.42 &&
+    s.ret8 >= 0.008;
 
-  if (structuralSignal || fastBreakoutSignal) {
+  if (structural32 || steady48 || fastBreakout) {
     const broadConfirmed = structBreadth >= 2 || fastBreadth >= 2;
     const baseTarget = broadConfirmed ? 0.46 : 0.32;
     const maxTotalInvested = broadConfirmed ? 0.94 : 0.46;
-    // Downside-volatility targeted sizing: clean upside breakouts keep full allocation; choppy/high-downside-vol assets shrink
-    const volScale = clamp(0.0033 / normVol, 0.55, 1.25);
+    // Downside-volatility targeted sizing: smooth upside breakouts retain full allocation; high downside vol shrinks
+    const sizingVol = Math.max(s.sigmaDown, 0.72 * s.sigma);
+    const volScale = clamp(0.0033 / sizingVol, 0.58, 1.25);
     const pct = Math.round(clamp(baseTarget * volScale * sizeThrottle * 100, MIN_PCT, 58));
     return tryPlaceBuy(s, t, pct, maxTotalInvested);
   }
