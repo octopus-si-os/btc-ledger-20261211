@@ -1,4 +1,4 @@
-// BTC Ledger Strategy — Iteration 2 (Volatility-Normalized Regime, Efficiency Ratio, Cross-Asset Breadth)
+// BTC Ledger Strategy — Iteration 3 (Dual-Scale Trend + Profit-Ratcheting Stops + Portfolio DD Control)
 // Protocol: agent-fun/btc-ledger/v1 (lockstep newline-delimited JSON on stdin/stdout).
 // Runtime: Node 22+ erasable TypeScript, zero dependencies, deterministic.
 
@@ -27,15 +27,21 @@ interface AssetState {
   pending: PendingOrder | null;
   closes: number[];
   logRets: number[];
-  ranges: number[];
-  emaFast: number;
-  emaSlow: number;
-  emaSlowHistory: number[];
-  sigma: number;
-  ret16: number;
+  emaFast: number;     // 8-bar (2h)
+  emaMid: number;      // 20-bar (5h)
+  emaSlow: number;     // 40-bar (10h)
+  emaMidHist: number[];
+  emaSlowHist: number[];
+  sigma: number;       // rolling 24-bar realized 15m log-return stdev
+  ret1: number;
+  ret2: number;
   ret8: number;
+  ret12: number;
+  ret16: number;
+  ret32: number;
+  er12: number;
   er16: number;
-  er8: number;
+  er32: number;
   entryPrice: number;
   peakPrice: number;
   barsHeld: number;
@@ -49,6 +55,7 @@ let firstStepT: number | null = null;
 let currentStepT: number | null = null;
 let stepIndex = 0;
 let peakEquity = PBTC_PER_BTC;
+let consecutiveLosses = 0;
 let complianceOrderPlaced = false;
 
 function valueOf(qty: bigint, price: bigint): bigint {
@@ -73,15 +80,21 @@ function getOrCreate(name: string): AssetState {
       pending: null,
       closes: [],
       logRets: [],
-      ranges: [],
       emaFast: 0,
+      emaMid: 0,
       emaSlow: 0,
-      emaSlowHistory: [],
+      emaMidHist: [],
+      emaSlowHist: [],
       sigma: 0.0035,
-      ret16: 0,
+      ret1: 0,
+      ret2: 0,
       ret8: 0,
+      ret12: 0,
+      ret16: 0,
+      ret32: 0,
+      er12: 0,
       er16: 0,
-      er8: 0,
+      er32: 0,
       entryPrice: 0,
       peakPrice: 0,
       barsHeld: 0,
@@ -126,6 +139,16 @@ function settleAssetPending(s: AssetState, t: number, open: bigint): void {
       btcBalance += proceeds;
       s.qty -= p.amount;
       confirmedTrades += 1;
+      const fillPrice = Number(open);
+      // Track net realized round-trip outcome (including 0.6% round-trip fee)
+      if (s.entryPrice > 0) {
+        const netRet = (fillPrice / s.entryPrice) * 0.994009 - 1;
+        if (netRet < 0) {
+          consecutiveLosses += 1;
+        } else {
+          consecutiveLosses = 0;
+        }
+      }
       if (s.qty === 0n) {
         s.entryPrice = 0;
         s.peakPrice = 0;
@@ -169,13 +192,23 @@ function anyPendingBuy(t: number): boolean {
   return false;
 }
 
-function tryPlaceBuy(s: AssetState, t: number, pct: number): Decision {
-  const clamped = Math.max(MIN_PCT, Math.min(MAX_PCT, Math.floor(pct)));
+function currentInvestedFraction(t: number): number {
+  const eq = computeEquity();
+  if (eq <= 0n) return 0;
+  const avail = btcBalance - reservedBuyBtc(t);
+  const invested = eq - avail;
+  return clamp(Number(invested) / Number(eq), 0, 1);
+}
+
+function tryPlaceBuy(s: AssetState, t: number, pct: number, maxTotalInvested: number): Decision {
   const eq = computeEquity();
   const avail = btcBalance - reservedBuyBtc(t);
   if (avail <= 0n || eq <= 0n) return HOLD;
+  const curInv = currentInvestedFraction(t);
+  const roomPct = Math.floor((maxTotalInvested - curInv) * 100);
+  if (roomPct < MIN_PCT) return HOLD;
   const maxAffordablePct = Number((avail * 100n) / eq);
-  const finalPct = Math.min(clamped, maxAffordablePct);
+  const finalPct = Math.min(Math.floor(pct), roomPct, maxAffordablePct, MAX_PCT);
   if (finalPct < MIN_PCT) return HOLD;
   const spend = (eq * BigInt(finalPct)) / 100n;
   if (spend <= 0n || spend > avail) return HOLD;
@@ -221,14 +254,36 @@ function computeSigma(logRets: number[], window: number): number {
   return clamp(stdev, 0.0020, 0.025);
 }
 
-function computeBreadth(): number {
-  let bullish = 0;
-  for (const s of assets.values()) {
-    if (s.closes.length >= 16 && s.ret16 > 0.008 && s.closes[s.closes.length - 1]! > s.emaSlow) {
-      bullish += 1;
+function maxPriorClose(closes: number[], lookback: number): number {
+  const n = closes.length;
+  const start = Math.max(0, n - 1 - lookback);
+  let hi = 0;
+  for (let i = start; i < n - 1; i++) {
+    if (closes[i]! > hi) hi = closes[i]!;
+  }
+  return hi;
+}
+
+function computeFastBreadth(): number {
+  let count = 0;
+  for (const a of assets.values()) {
+    const n = a.closes.length;
+    if (n >= 16 && a.ret12 >= 0.011 && a.er12 >= 0.34 && a.closes[n - 1]! > a.emaMid) {
+      count += 1;
     }
   }
-  return bullish;
+  return count;
+}
+
+function computeStructuralBreadth(): number {
+  let count = 0;
+  for (const a of assets.values()) {
+    const n = a.closes.length;
+    if (n >= 32 && a.ret32 >= 0.012 && a.closes[n - 1]! > a.emaSlow && a.emaFast > a.emaSlow) {
+      count += 1;
+    }
+  }
+  return count;
 }
 
 function decide(line: string): Decision {
@@ -277,6 +332,7 @@ function decide(line: string): Decision {
 
   const eqNow = computeEquity();
   if (eqNow > peakEquity) peakEquity = eqNow;
+  const portDD = peakEquity > 0n ? 1 - Number(eqNow) / Number(peakEquity) : 0;
 
   const oNum = Number(oBig);
   const hNum = Number(hBig);
@@ -289,61 +345,92 @@ function decide(line: string): Decision {
   }
   s.closes.push(cNum);
   const intrabarRange = (hNum - lNum) / cNum;
-  s.ranges.push(intrabarRange);
 
   const n = s.closes.length;
-  const alphaFast = 2 / (8 + 1);
-  const alphaSlow = 2 / (24 + 1);
+  const aFast = 2 / (8 + 1);
+  const aMid = 2 / (20 + 1);
+  const aSlow = 2 / (40 + 1);
   if (n === 1) {
     s.emaFast = cNum;
+    s.emaMid = cNum;
     s.emaSlow = cNum;
   } else {
-    s.emaFast = alphaFast * cNum + (1 - alphaFast) * s.emaFast;
-    s.emaSlow = alphaSlow * cNum + (1 - alphaSlow) * s.emaSlow;
+    s.emaFast = aFast * cNum + (1 - aFast) * s.emaFast;
+    s.emaMid = aMid * cNum + (1 - aMid) * s.emaMid;
+    s.emaSlow = aSlow * cNum + (1 - aSlow) * s.emaSlow;
   }
-  s.emaSlowHistory.push(s.emaSlow);
+  s.emaMidHist.push(s.emaMid);
+  s.emaSlowHist.push(s.emaSlow);
 
   s.sigma = computeSigma(s.logRets, 24);
-  s.ret16 = n > 16 ? Math.log(cNum / s.closes[n - 17]!) : 0;
+  s.ret1 = n > 1 ? Math.log(cNum / s.closes[n - 2]!) : 0;
+  s.ret2 = n > 2 ? Math.log(cNum / s.closes[n - 3]!) : 0;
   s.ret8 = n > 8 ? Math.log(cNum / s.closes[n - 9]!) : 0;
+  s.ret12 = n > 12 ? Math.log(cNum / s.closes[n - 13]!) : 0;
+  s.ret16 = n > 16 ? Math.log(cNum / s.closes[n - 17]!) : 0;
+  s.ret32 = n > 32 ? Math.log(cNum / s.closes[n - 33]!) : 0;
+  s.er12 = computeEfficiencyRatio(s.closes, 12);
   s.er16 = computeEfficiencyRatio(s.closes, 16);
-  s.er8 = computeEfficiencyRatio(s.closes, 8);
+  s.er32 = computeEfficiencyRatio(s.closes, 32);
 
-  // Position management if currently holding this asset
+  // --- EXIT MANAGEMENT FOR HELD POSITIONS ---
   if (s.qty > 0n) {
     s.barsHeld += 1;
     if (cNum > s.peakPrice) s.peakPrice = cNum;
     const pnl = s.entryPrice > 0 ? cNum / s.entryPrice - 1 : 0;
+    const peakPnl = s.entryPrice > 0 ? s.peakPrice / s.entryPrice - 1 : 0;
     const ddFromPeak = s.peakPrice > 0 ? 1 - cNum / s.peakPrice : 0;
 
-    // Volatility-scaled Chandelier trailing stop (wide enough for 15m noise, tight enough for DD control)
-    const trailStop = clamp(5.0 * s.sigma, 0.018, 0.036);
-    const hardStop = clamp(4.2 * s.sigma, 0.016, 0.030);
-
-    // 1) Hard loss stop or trailing stop hit
-    if (pnl <= -hardStop || ddFromPeak >= trailStop) {
-      s.cooldownUntilStep = stepIndex + 8;
+    // 1) Flash-crash / sudden shock exit
+    const shockDrop1 = s.ret1 <= -Math.max(0.018, 3.4 * s.sigma);
+    const shockDrop2 = s.ret2 <= -Math.max(0.025, 4.2 * s.sigma);
+    if (shockDrop1 || shockDrop2) {
+      s.cooldownUntilStep = stepIndex + 12;
       return tryPlaceSellAll(s, t, cBig);
     }
 
-    // 2) Structural trend breakdown: EMA fast crosses below EMA slow and close below slow EMA
-    if (s.barsHeld >= 4 && s.emaFast < s.emaSlow && cNum < s.emaSlow) {
-      s.cooldownUntilStep = stepIndex + 6;
+    // 2) Portfolio-level emergency drawdown guard on losing positions
+    if (portDD >= 0.024 && pnl < -0.005) {
+      s.cooldownUntilStep = stepIndex + 16;
+      return tryPlaceSellAll(s, t, cBig);
+    }
+
+    // 3) Asymmetric profit-ratcheting trailing stop (protects peakEquity for F*(1-D) score)
+    let trailStop = clamp(5.2 * s.sigma, 0.020, 0.036);
+    const hardStop = clamp(4.0 * s.sigma, 0.015, 0.026);
+    let breakevenFloor = false;
+
+    if (peakPnl >= 0.055) {
+      trailStop = clamp(3.0 * s.sigma, 0.013, 0.022);
+      breakevenFloor = true;
+    } else if (peakPnl >= 0.028) {
+      trailStop = clamp(3.8 * s.sigma, 0.015, 0.026);
+      breakevenFloor = true;
+    }
+
+    if (pnl <= -hardStop || ddFromPeak >= trailStop || (breakevenFloor && pnl <= 0.003)) {
+      s.cooldownUntilStep = stepIndex + (pnl < 0.006 ? 12 : 6);
+      return tryPlaceSellAll(s, t, cBig);
+    }
+
+    // 4) Structural trend breakdown
+    if (s.barsHeld >= 6 && s.emaFast < s.emaMid && cNum < s.emaMid && s.ret8 < -0.006) {
+      s.cooldownUntilStep = stepIndex + (pnl < 0.006 ? 10 : 6);
       return tryPlaceSellAll(s, t, cBig);
     }
 
     return HOLD;
   }
 
-  // Late-window compliance safeguard: guarantee >= 1 filled trade on 288-step window
+  // --- LATE-WINDOW COMPLIANCE SAFEGUARD ---
+  // Guarantee >= 1 filled trade on 288-step window even in monotonic bear/flat-chop regimes.
   if (stepIndex >= 285 && confirmedTrades === 0 && !complianceOrderPlaced && !anyPendingBuy(t)) {
-    // Pick the calmest asset (lowest sigma) among those already seen
     let calmest = s;
     for (const a of assets.values()) {
       if (a.sigma < calmest.sigma) calmest = a;
     }
     if (s.name === calmest.name || stepIndex >= 286) {
-      const dec = tryPlaceBuy(s, t, MIN_PCT);
+      const dec = tryPlaceBuy(s, t, MIN_PCT, 1.0);
       if (dec.action === 'buy') {
         complianceOrderPlaced = true;
         return dec;
@@ -352,54 +439,76 @@ function decide(line: string): Decision {
     return HOLD;
   }
 
-  // No new speculative entries in the last 6 bars (90m) — insufficient runway for 60 bps round-trip fee
+  // No new speculative entries in final 6 bars (90m) — insufficient time to clear 60 bps round-trip fee
   if (stepIndex >= 282) return HOLD;
 
-  // Respect post-stop cooldown and warmup
-  if (n < 20 || stepIndex < s.cooldownUntilStep) return HOLD;
+  // Hard portfolio drawdown circuit breaker: stop opening new risk after 2.4% DD
+  if (portDD >= 0.024) return HOLD;
 
-  // Compute Donchian 24-bar prior high (excluding current bar)
-  const lookbackStart = Math.max(0, n - 25);
-  let prevHigh24 = 0;
-  for (let i = lookbackStart; i < n - 1; i++) {
-    if (s.closes[i]! > prevHigh24) prevHigh24 = s.closes[i]!;
+  // Respect cooldown and minimum warmup
+  if (n < 24 || stepIndex < s.cooldownUntilStep) return HOLD;
+
+  // Intrabar shock / exhaustion-wick veto
+  const shockRange = intrabarRange > Math.max(0.042, 8.5 * s.sigma);
+  const upperWickRatio = hNum > lNum ? (hNum - cNum) / (hNum - lNum) : 0;
+  if (shockRange || upperWickRatio > 0.62 || cNum < oNum * 0.995) return HOLD;
+
+  // Adaptive stringency & sizing throttle based on live drawdown and loss streak
+  let zPenalty = 0;
+  let sizeThrottle = 1.0;
+  if (consecutiveLosses >= 2 || portDD >= 0.014) {
+    zPenalty = 0.65;
+    sizeThrottle = 0.55;
+  } else if (consecutiveLosses >= 1 || portDD >= 0.007) {
+    zPenalty = 0.30;
+    sizeThrottle = 0.75;
   }
 
-  const z16 = s.ret16 / (s.sigma * 4.0);
-  const z8 = s.ret8 / (s.sigma * Math.SQRT2 * 2.0);
-  const slowRising = s.emaSlowHistory.length >= 5 && s.emaSlow > s.emaSlowHistory[s.emaSlowHistory.length - 5]!;
-  const breadth = computeBreadth();
+  const fastBreadth = computeFastBreadth();
+  const structBreadth = computeStructuralBreadth();
+  const prevHigh32 = maxPriorClose(s.closes, 32);
+  const midRising = s.emaMidHist.length >= 5 && s.emaMid > s.emaMidHist[s.emaMidHist.length - 5]!;
+  const slowRising = s.emaSlowHist.length >= 6 && s.emaSlow > s.emaSlowHist[s.emaSlowHist.length - 6]!;
 
-  // Intrabar shock / upper-wick rejection veto
-  const shockRange = intrabarRange > Math.max(0.045, 9.0 * s.sigma);
-  const upperWickRatio = hNum > lNum ? (hNum - cNum) / (hNum - lNum) : 0;
-  if (shockRange || upperWickRatio > 0.65 || cNum < oNum * 0.994) return HOLD;
+  const z12 = s.ret12 / (s.sigma * Math.sqrt(12));
+  const z32 = s.ret32 / (s.sigma * Math.sqrt(32));
+  const z8 = s.ret8 / (s.sigma * Math.sqrt(8));
 
-  // Trend alignment + Donchian breakout + fee-cleared momentum + efficiency ratio
-  const trendAligned = cNum > s.emaFast && s.emaFast > s.emaSlow && slowRising;
-  const breakout = cNum >= prevHigh24 * 0.998;
-  const cleanTrend = s.er16 >= 0.36 || (s.er8 >= 0.48 && s.er16 >= 0.28);
+  // PATH 1: Structural multi-hour trend (32-bar = 8h, filters out 36-bar chop cycles!)
+  const structuralSignal =
+    n >= 34 &&
+    cNum > s.emaFast &&
+    s.emaFast > s.emaMid &&
+    s.emaMid > s.emaSlow &&
+    midRising &&
+    slowRising &&
+    cNum >= prevHigh32 * 0.996 &&
+    s.ret32 >= (structBreadth >= 2 ? 0.020 : 0.028) &&
+    z32 >= (structBreadth >= 2 ? 1.85 : 2.35) + zPenalty &&
+    s.er32 >= (structBreadth >= 2 ? 0.28 : 0.36) &&
+    s.ret8 >= 0.003 &&
+    z8 >= 0.5;
 
-  // Broad altcoin regime vs idiosyncratic single-asset breakout
-  const minZ16 = breadth >= 2 ? 1.65 : 2.15;
-  const minRet16 = breadth >= 2 ? 0.015 : 0.020;
-  const minEr = breadth >= 2 ? 0.34 : 0.44;
+  // PATH 2: High-velocity cross-market breakout (requires breadth >= 2 to prevent single-asset chop)
+  const fastBreakoutSignal =
+    fastBreadth >= 2 &&
+    cNum > s.emaFast &&
+    s.emaFast > s.emaMid &&
+    midRising &&
+    cNum >= prevHigh32 * 0.998 &&
+    s.ret12 >= 0.015 &&
+    z12 >= 1.75 + zPenalty &&
+    s.er12 >= 0.42 &&
+    s.ret8 >= 0.008;
 
-  if (
-    trendAligned &&
-    breakout &&
-    cleanTrend &&
-    s.er16 >= minEr &&
-    s.ret16 >= minRet16 &&
-    z16 >= minZ16 &&
-    s.ret8 >= 0.005 &&
-    z8 >= 0.9
-  ) {
-    // Inverse-volatility position sizing: calm assets get larger size, noisy assets smaller
-    const baseTarget = breadth >= 2 ? 0.42 : 0.30;
-    const volScale = clamp(0.0033 / s.sigma, 0.60, 1.25);
-    const pct = Math.round(clamp(baseTarget * volScale * 100, MIN_PCT, 55));
-    return tryPlaceBuy(s, t, pct);
+  if (structuralSignal || fastBreakoutSignal) {
+    const broadConfirmed = structBreadth >= 2 || fastBreadth >= 2;
+    const baseTarget = broadConfirmed ? 0.44 : 0.30;
+    const maxTotalInvested = broadConfirmed ? 0.92 : 0.45;
+    // Volatility-targeted sizing: calm assets get larger share, high-vol assets smaller
+    const volScale = clamp(0.0032 / s.sigma, 0.55, 1.25);
+    const pct = Math.round(clamp(baseTarget * volScale * sizeThrottle * 100, MIN_PCT, 55));
+    return tryPlaceBuy(s, t, pct, maxTotalInvested);
   }
 
   return HOLD;
